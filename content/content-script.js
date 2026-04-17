@@ -12,8 +12,8 @@ if (!window.__OPENBDR_INITIALIZED__) {
     // EVENT BUFFERING
     // ============================================================================
 
-    const eventBuffer = [];
-    const MAX_BUFFER_SIZE = 20;
+    let eventBuffer = [];
+    const MAX_BUFFER_SIZE = 200; // Hard cap on local buffer
     const FLUSH_INTERVAL_MS = 2000;
     let flushTimeout = null;
 
@@ -38,6 +38,12 @@ if (!window.__OPENBDR_INITIALIZED__) {
         }
 
         try {
+            // Send a lightweight wakeup ping first, then the batch.
+            // This forces Chrome to revive the service worker if it was suspended.
+            chrome.runtime.sendMessage({ type: 'PULSE' }, () => {
+                // Ignore response — the point is just to wake the worker
+                if (chrome.runtime.lastError) { /* swallow */ }
+            });
             chrome.runtime.sendMessage({
                 type: 'LOG_BATCH',
                 events: eventsToFlush,
@@ -189,8 +195,15 @@ if (!window.__OPENBDR_INITIALIZED__) {
                     
                     // Cleanup history map to prevent memory leak
                     if (attributeLogHistory.size > 100) {
-                        const oldestKey = attributeLogHistory.keys().next().value;
-                        attributeLogHistory.delete(oldestKey);
+                        let oldestKey = null;
+                        let oldestTime = Infinity;
+                        for (const [k, v] of attributeLogHistory.entries()) {
+                            if (v < oldestTime) {
+                                oldestTime = v;
+                                oldestKey = k;
+                            }
+                        }
+                        if (oldestKey) attributeLogHistory.delete(oldestKey);
                     }
                 }
             }

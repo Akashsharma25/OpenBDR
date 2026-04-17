@@ -61,7 +61,7 @@ $ManifestContent = @"
 "@
 
 $ManifestDest = Join-Path $ProjectRoot "native_host\$ManifestFileName"
-$ManifestContent | Out-File -FilePath $ManifestDest -Encoding utf8
+[System.IO.File]::WriteAllText($ManifestDest, $ManifestContent, (New-Object System.Text.UTF8Encoding $false))
 Write-Host "[+] Bridge: Generated manifest at $ManifestDest" -ForegroundColor Green
 
 # 5. Register with Browsers (Windows Registry)

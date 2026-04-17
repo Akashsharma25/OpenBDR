@@ -30,6 +30,19 @@ document.addEventListener('DOMContentLoaded', async () => {
 /**
  * Render stats UI
  */
+function escapeHTML(str) {
+    if (typeof str !== 'string') return String(str);
+    return str.replace(/[&<>'"]/g, 
+        tag => ({
+            '&': '&amp;',
+            '<': '&lt;',
+            '>': '&gt;',
+            "'": '&#39;',
+            '"': '&quot;'
+        }[tag] || tag)
+    );
+}
+
 function renderStats(stats) {
     const contentEl = document.getElementById('content');
 
@@ -38,7 +51,7 @@ function renderStats(stats) {
         .sort((a, b) => b[1] - a[1])
         .map(([type, count]) => `
       <div class="event-type-row">
-        <span class="event-type-name">${type}</span>
+        <span class="event-type-name">${escapeHTML(type)}</span>
         <span class="event-type-count">${count}</span>
       </div>
     `)
@@ -46,6 +59,7 @@ function renderStats(stats) {
 
     const connectedClass = stats.connected ? 'status-connected' : 'status-fallback';
     const statusText = stats.connected ? '● SQLite (Connected)' : '● Offline (Buffering)';
+    const safeDbFile = escapeHTML(stats.dbFile || '~/.openbdr/openbdr.db');
 
     contentEl.innerHTML = `
     <div class="connection-status">
@@ -62,7 +76,7 @@ function renderStats(stats) {
     
     <div class="partition-info">
       <div class="label">Database Location</div>
-      <div class="path">${stats.dbFile || '~/.openbdr/openbdr.db'}</div>
+      <div class="path">${safeDbFile}</div>
     </div>
     
     <div class="settings-section">
@@ -70,7 +84,7 @@ function renderStats(stats) {
       <div class="setting-row">
         <span class="setting-label">Database Path</span>
         <input type="text" id="dbFile" class="setting-input" 
-               value="${stats.dbFile || ''}" 
+               value="${safeDbFile}" 
                placeholder="~/.openbdr/openbdr.db">
       </div>
     </div>
@@ -81,8 +95,9 @@ function renderStats(stats) {
     </div>
     
     <div class="actions">
-      <button id="reconnectBtn" class="btn-primary">Reconnect Host</button>
-      <button id="saveBtn" class="btn-secondary">Update Path</button>
+      <button id="btn-reconnect" class="btn-primary">Reconnect Host</button>
+      <button id="btn-clear-session" class="btn-danger">Clear Session</button>
+      <button id="saveBtn" class="btn-secondary" style="margin-top: 8px;">Update Path</button>
     </div>
   `;
 
@@ -94,24 +109,70 @@ function renderStats(stats) {
  * Setup button event listeners
  */
 function setupEventListeners() {
-    // Reconnect button
-    document.getElementById('reconnectBtn')?.addEventListener('click', async () => {
-        const btn = document.getElementById('reconnectBtn');
-        btn.textContent = 'Connecting...';
+    // ── Reconnect button ──────────────────────────────────────────────────────────
+    document.getElementById('btn-reconnect')?.addEventListener('click', async () => {
+        const btn = document.getElementById('btn-reconnect');
+        const statusEl = document.querySelector('.connection-status span:first-child');
+
         btn.disabled = true;
+        btn.textContent = 'Reconnecting…';
 
         try {
-            const result = await chrome.runtime.sendMessage({ type: 'RECONNECT_HOST' });
-            if (result?.success) {
-                btn.textContent = 'Connected!';
-                setTimeout(() => location.reload(), 1000);
+            const response = await chrome.runtime.sendMessage({ type: 'RECONNECT_HOST' });
+
+            if (response?.success) {
+                btn.textContent = '✓ Connected';
+                if (statusEl) {
+                    statusEl.textContent = '● SQLite (Connected)';
+                    statusEl.className = 'status-connected';
+                }
             } else {
-                btn.textContent = 'Failed to Connect';
-                setTimeout(() => { btn.textContent = 'Reconnect Host'; btn.disabled = false; }, 2000);
+                btn.textContent = '✗ Failed';
+                if (statusEl) {
+                    statusEl.textContent = '● Offline (Failed)';
+                    statusEl.className = 'status-fallback';
+                }
             }
         } catch (e) {
-            btn.textContent = 'Error';
-            setTimeout(() => { btn.textContent = 'Reconnect Host'; btn.disabled = false; }, 2000);
+            btn.textContent = '✗ Error';
+            if (statusEl) statusEl.textContent = '● Error';
+        } finally {
+            setTimeout(() => {
+                btn.disabled = false;
+                btn.textContent = 'Reconnect Host';
+                location.reload();
+            }, 2000);
+        }
+    });
+
+    // ── Clear Session button ──────────────────────────────────────────────────────
+    document.getElementById('btn-clear-session')?.addEventListener('click', async () => {
+        const btn = document.getElementById('btn-clear-session');
+
+        if (!confirm('Start a new session? The dashboard will show only events from this point forward. Old data is preserved in the SQLite database.')) {
+            return;
+        }
+
+        btn.disabled = true;
+        btn.textContent = 'Clearing…';
+
+        try {
+            const response = await chrome.runtime.sendMessage({ type: 'RESET_SESSION' });
+
+            if (response?.success) {
+                btn.textContent = '✓ New Session Started';
+            } else {
+                btn.textContent = '✗ Failed';
+            }
+        } catch (e) {
+            btn.textContent = '✗ Error';
+            console.error('[OpenBDR] RESET_SESSION failed:', e);
+        } finally {
+            setTimeout(() => {
+                btn.disabled = false;
+                btn.textContent = 'Clear Session';
+                location.reload();
+            }, 2000);
         }
     });
 

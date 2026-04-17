@@ -75,7 +75,9 @@ class OpenBDRHost:
         """Initialize SQLite database"""
         try:
             os.makedirs(os.path.dirname(self.db_file), exist_ok=True)
-            self.db_conn = sqlite3.connect(self.db_file)
+            # Enable autocommit mode (isolation_level=None) to release the exclusive write lock
+            # immediately after each query. Extend timeout to 10s to gracefully handle concurrency.
+            self.db_conn = sqlite3.connect(self.db_file, isolation_level=None, timeout=10.0)
             
             # Optimization: Enable Write-Ahead Logging (WAL) for better concurrency
             self.db_conn.execute('PRAGMA journal_mode=WAL')
@@ -96,7 +98,7 @@ class OpenBDRHost:
             cursor.execute('CREATE INDEX IF NOT EXISTS idx_type ON events(eventType)')
             
             self.db_conn.commit()
-            self.log_error(f"SQLite database initialized: {self.db_file}")
+            self.log_info(f"SQLite database initialized: {self.db_file}")
         except Exception as e:
             self.log_error(f"Failed to initialize SQLite: {e}")
             sys.exit(1)
@@ -162,12 +164,30 @@ class OpenBDRHost:
                 self.save_state()
             except Exception as e:
                 self.log_error(f"Failed to commit SQLite transaction: {e}")
+                
+    def cleanup_old_events(self, days=30):
+        """Delete events older than specified days to prevent boundless growth"""
+        if not self.db_conn:
+            return
+        try:
+            cutoff = (datetime.datetime.now() - datetime.timedelta(days=days)).isoformat()
+            cursor = self.db_conn.cursor()
+            cursor.execute("DELETE FROM events WHERE timestamp < ?", (cutoff,))
+            deleted = cursor.rowcount
+            self.db_conn.commit()
+            if deleted > 0:
+                self.log_error(f"Cleaned up {deleted} old events (older than {days} days)")
+        except Exception as e:
+            self.log_error(f"Failed to cleanup old events: {e}")
     
     def handle_message(self, message):
         """Handle incoming message from extension"""
         msg_type = message.get('type')
         
         if msg_type == 'SESSION_START':
+            # Cleanup old events before starting new session
+            self.cleanup_old_events(days=30)
+            
             # Log session start event
             self.write_event({
                 'timestamp': datetime.datetime.now().isoformat(),
@@ -187,6 +207,17 @@ class OpenBDRHost:
             })
             self.flush()
             return {'success': True}
+            
+        elif msg_type == 'WIPE_DATABASE':
+            try:
+                cursor = self.db_conn.cursor()
+                cursor.execute("DELETE FROM events")
+                self.db_conn.commit()
+                self.buffer_count = 0
+                return {'success': True}
+            except Exception as e:
+                self.log_error(f"Failed to wipe events: {e}")
+                return {'success': False, 'error': str(e)}
         
         elif msg_type == 'LOG_EVENT':
             event = message.get('event', {})
@@ -199,6 +230,33 @@ class OpenBDRHost:
                 self.write_event(event)
             self.flush()
             return {'success': True, 'count': len(events)}
+            
+        elif msg_type == 'QUERY':
+            limit = message.get('limit', 100)
+            event_type = message.get('eventType')
+            
+            try:
+                cursor = self.db_conn.cursor()
+                if event_type:
+                    cursor.execute("SELECT eventId, timestamp, eventType, payload, metadata FROM events WHERE eventType = ? ORDER BY timestamp DESC LIMIT ?", (event_type, limit))
+                else:
+                    cursor.execute("SELECT eventId, timestamp, eventType, payload, metadata FROM events ORDER BY timestamp DESC LIMIT ?", (limit,))
+                
+                rows = cursor.fetchall()
+                results = []
+                for row in rows:
+                    results.append({
+                        'eventId': row[0],
+                        'timestamp': row[1],
+                        'eventType': row[2],
+                        'payload': json.loads(row[3]) if row[3] else {},
+                        'metadata': json.loads(row[4]) if row[4] else {}
+                    })
+                return {'success': True, 'results': results}
+                
+            except Exception as e:
+                self.log_error(f"Failed to query events: {e}")
+                return {'success': False, 'error': str(e)}
         
         elif msg_type == 'GET_STATUS':
             try:
@@ -262,7 +320,12 @@ class OpenBDRHost:
     
     def log_error(self, message):
         """Log error to stderr (visible in Chrome's extension error log)"""
-        sys.stderr.write(f"[OpenBDR Host] {message}\n")
+        sys.stderr.write(f"[OpenBDR Host] ERROR: {message}\n")
+        sys.stderr.flush()
+
+    def log_info(self, message):
+        """Log informational message to stderr"""
+        sys.stderr.write(f"[OpenBDR Host] INFO: {message}\n")
         sys.stderr.flush()
 
 
@@ -285,8 +348,27 @@ def send_message(message):
     sys.stdout.buffer.flush()
 
 
+def kill_zombie_hosts():
+    """Chrome Native Messaging on Windows orphans python.exe when using .bat wrappers.
+    This safely finds and terminates old zombie hosts before they lock the DB."""
+    import os, subprocess
+    try:
+        current_pid = os.getpid()
+        cmd = f"Get-CimInstance Win32_Process | Where-Object {{ $_.CommandLine -match 'openbdr_host.py' -and $_.ProcessId -ne {current_pid} }} | ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force }}"
+        subprocess.run(
+            ['powershell', '-Command', cmd], 
+            creationflags=subprocess.CREATE_NO_WINDOW,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            stdin=subprocess.DEVNULL,
+            timeout=5
+        )
+    except Exception:
+        pass
+
 def main():
     """Main entry point"""
+    kill_zombie_hosts()
     host = OpenBDRHost()
     
     def cleanup(signum=None, frame=None):
